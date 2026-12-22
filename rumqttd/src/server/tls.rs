@@ -7,7 +7,7 @@ use {
     tokio_native_tls::native_tls::Error as NativeTlsError,
 };
 
-use crate::TlsConfig;
+use crate::{ClientCert, TlsConfig};
 #[cfg(feature = "verify-client-cert")]
 use tokio_rustls::rustls::{server::WebPkiClientVerifier, RootCertStore};
 #[cfg(feature = "use-rustls")]
@@ -19,6 +19,9 @@ use {
 };
 
 use crate::link::network::N;
+
+#[cfg(all(feature = "use-rustls", not(feature = "verify-client-cert")))]
+use client_cert::AnyClientCert;
 
 #[derive(Debug, thiserror::Error)]
 #[error("Acceptor error")]
@@ -84,16 +87,13 @@ fn extract_tenant_id(der: &[u8]) -> Result<Option<String>, Error> {
     Ok(Some(tenant_id))
 }
 
-#[cfg(feature = "verify-client-cert")]
+#[cfg(feature = "use-rustls")]
 /// Extract the certificate's subject Common Name (CN). Returns None on any
 /// parse failure or absence — never errors.
 fn extract_cn(der: &[u8]) -> Option<String> {
     let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
-    cert.subject()
-        .iter_common_name()
-        .next()
-        .and_then(|cn| cn.as_str().ok())
-        .map(|s| s.to_string())
+    let name = cert.subject().iter_common_name().next()?;
+    name.as_str().ok().map(str::to_owned)
 }
 
 #[allow(dead_code)]
@@ -114,7 +114,8 @@ impl TLSAcceptor {
                 capath,
                 certpath,
                 keypath,
-            } => Self::rustls(capath, certpath, keypath),
+                request_client_cert,
+            } => Self::rustls(capath, certpath, keypath, *request_client_cert),
             #[cfg(feature = "use-native-tls")]
             TlsConfig::NativeTls {
                 pkcs12path,
@@ -130,27 +131,32 @@ impl TLSAcceptor {
     pub async fn accept(
         &self,
         stream: TcpStream,
-    ) -> Result<(Option<String>, Option<String>, Box<dyn N>), Error> {
+    ) -> Result<(Option<String>, Option<ClientCert>, Box<dyn N>), Error> {
         match self {
             #[cfg(feature = "use-rustls")]
             TLSAcceptor::Rustls { acceptor } => {
                 let stream = acceptor.accept(stream).await?;
 
+                let client_cert = stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|chain| chain.first())
+                    .map(|cert| ClientCert {
+                        common_name: extract_cn(cert),
+                        der: cert.to_vec(),
+                    });
+
                 #[cfg(feature = "verify-client-cert")]
-                let (tenant_id, cn) = {
-                    let (_, session) = stream.get_ref();
-                    let peer_certificates = session
-                        .peer_certificates()
-                        .ok_or(Error::NoPeerCertificate)?;
-                    let tenant_id = extract_tenant_id(&peer_certificates[0])?;
-                    let cn = extract_cn(&peer_certificates[0]);
-                    (tenant_id, cn)
+                let tenant_id = {
+                    let cert = client_cert.as_ref().ok_or(Error::NoPeerCertificate)?;
+                    extract_tenant_id(&cert.der)?
                 };
                 #[cfg(not(feature = "verify-client-cert"))]
-                let (tenant_id, cn): (Option<String>, Option<String>) = (None, None);
+                let tenant_id = None;
 
                 let network = Box::new(stream);
-                Ok((tenant_id, cn, network))
+                Ok((tenant_id, client_cert, network))
             }
             #[cfg(feature = "use-native-tls")]
             TLSAcceptor::NativeTLS { acceptor } => {
@@ -198,7 +204,12 @@ impl TLSAcceptor {
         ca_path: &Option<String>,
         cert_path: &String,
         key_path: &String,
+        request_client_cert: bool,
     ) -> Result<TLSAcceptor, Error> {
+        // The feature demands a certificate, which covers asking for one.
+        #[cfg(feature = "verify-client-cert")]
+        let _ = request_client_cert;
+
         #[cfg(feature = "verify-client-cert")]
         let Some(ca_path) = ca_path
         else {
@@ -209,7 +220,7 @@ impl TLSAcceptor {
         };
 
         #[cfg(not(feature = "verify-client-cert"))]
-        if ca_path.is_some() {
+        if ca_path.is_some() && !request_client_cert {
             tracing::warn!("verify-client-cert feature is disabled, CA cert will be ignored and no client authentication is done.");
         }
 
@@ -254,7 +265,11 @@ impl TLSAcceptor {
         };
 
         #[cfg(not(feature = "verify-client-cert"))]
-        let builder = builder.with_no_client_auth();
+        let builder = if request_client_cert {
+            builder.with_client_cert_verifier(Arc::new(AnyClientCert::new()))
+        } else {
+            builder.with_no_client_auth()
+        };
 
         let server_config = builder.with_single_cert(certs, key)?;
 
@@ -294,6 +309,133 @@ fn first_private_key_in_pemfile(key_path: &String) -> Result<PrivateKeyDer<'stat
                 return Err(Error::InvalidServerKey(key_path.clone()));
             }
             _ => {}
+        }
+    }
+}
+
+/// Client certificates that are requested, not required, and judged by the
+/// auth handler (`TlsConfig::Rustls::request_client_cert`).
+#[cfg(all(feature = "use-rustls", not(feature = "verify-client-cert")))]
+mod client_cert {
+    use tokio_rustls::rustls::{
+        client::danger::HandshakeSignatureValid,
+        crypto::{ring, WebPkiSupportedAlgorithms},
+        pki_types::{CertificateDer, SubjectPublicKeyInfoDer, UnixTime},
+        server::danger::{ClientCertVerified, ClientCertVerifier},
+        CertificateError, DigitallySignedStruct, DistinguishedName, Error, SignatureScheme,
+    };
+
+    /// Takes any certificate, or none, but insists that the client proves it
+    /// holds the certificate's private key.
+    ///
+    /// No CA is consulted: devices bring self-signed certificates, and the auth
+    /// handler knows them by the certificate itself.
+    #[derive(Debug)]
+    pub(super) struct AnyClientCert {
+        algorithms: WebPkiSupportedAlgorithms,
+    }
+
+    impl AnyClientCert {
+        pub(super) fn new() -> Self {
+            Self {
+                algorithms: ring::default_provider().signature_verification_algorithms,
+            }
+        }
+
+        /// Check a handshake signature against the certificate's public key.
+        ///
+        /// Uses the key alone rather than webpki's certificate parser, which
+        /// refuses X.509 v1, the version `openssl x509 -req` issues when it is
+        /// given no extensions.
+        fn verify(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            signed: &DigitallySignedStruct,
+            tls13: bool,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            let bad_encoding = || Error::InvalidCertificate(CertificateError::BadEncoding);
+            let bad_signature = || Error::InvalidCertificate(CertificateError::BadSignature);
+
+            let (_, parsed) =
+                x509_parser::parse_x509_certificate(cert).map_err(|_| bad_encoding())?;
+            let key = SubjectPublicKeyInfoDer::from(parsed.public_key().raw);
+            let key = webpki::RawPublicKeyEntity::try_from(&key).map_err(|_| bad_encoding())?;
+
+            // TLS 1.3 has no PKCS#1 v1.5 handshake signatures.
+            let pkcs1 = matches!(
+                signed.scheme,
+                SignatureScheme::RSA_PKCS1_SHA256
+                    | SignatureScheme::RSA_PKCS1_SHA384
+                    | SignatureScheme::RSA_PKCS1_SHA512
+            );
+            if tls13 && pkcs1 {
+                return Err(bad_signature());
+            }
+
+            let candidates = self
+                .algorithms
+                .mapping
+                .iter()
+                .find(|(scheme, _)| *scheme == signed.scheme)
+                .map(|(_, algorithms)| *algorithms)
+                .ok_or_else(bad_signature)?;
+            // An ECDSA scheme fixes the curve in TLS 1.3 (the first entry) but
+            // not in TLS 1.2.
+            let candidates = if tls13 {
+                &candidates[..1]
+            } else {
+                candidates
+            };
+            candidates
+                .iter()
+                .any(|algorithm| {
+                    key.verify_signature(*algorithm, message, signed.signature())
+                        .is_ok()
+                })
+                .then(HandshakeSignatureValid::assertion)
+                .ok_or_else(bad_signature)
+        }
+    }
+
+    impl ClientCertVerifier for AnyClientCert {
+        fn client_auth_mandatory(&self) -> bool {
+            false
+        }
+
+        fn root_hint_subjects(&self) -> &[DistinguishedName] {
+            &[]
+        }
+
+        fn verify_client_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _now: UnixTime,
+        ) -> Result<ClientCertVerified, Error> {
+            Ok(ClientCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            self.verify(message, cert, dss, false)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            self.verify(message, cert, dss, true)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.algorithms.supported_schemes()
         }
     }
 }

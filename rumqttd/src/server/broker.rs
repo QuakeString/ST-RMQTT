@@ -10,7 +10,7 @@ use crate::protocol::unified::UnifiedProtocol;
 use crate::protocol::{Packet, Protocol};
 #[cfg(any(feature = "use-rustls", feature = "use-native-tls"))]
 use crate::server::tls::{self, TLSAcceptor};
-use crate::{meters, scoped_client_id, ConnToken, ConnectionSettings, DisconnectHandler, Meter};
+use crate::{meters, scoped_client_id, ClientCert, ConnToken, ConnectionSettings, DisconnectHandler, Meter};
 use flume::{RecvError, SendError, Sender};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -38,7 +38,7 @@ use std::{io, thread};
 use crate::link::console;
 use crate::link::local::{self, LinkRx, LinkTx};
 use crate::router::{Event, Notification, Router};
-use crate::{Config, ConnectionId, ServerSettings};
+use crate::{Config, ConnectionId, ServerSettings, TlsConfig};
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::error::Elapsed;
@@ -402,19 +402,22 @@ impl<P: Protocol + Clone + Send + 'static> Server<P> {
 
     // Depending on TLS or not create a new Network
     async fn tls_accept(
-        &self,
+        tls: Option<&TlsConfig>,
         stream: TcpStream,
-    ) -> Result<(Box<dyn N>, Option<String>, Option<String>), Error> {
+    ) -> Result<(Box<dyn N>, Option<String>, Option<ClientCert>), Error> {
         #[cfg(any(feature = "use-rustls", feature = "use-native-tls"))]
-        match &self.config.tls {
+        match tls {
             Some(c) => {
-                let (tenant_id, cn, network) = TLSAcceptor::new(c)?.accept(stream).await?;
-                Ok((network, tenant_id, cn))
+                let (tenant_id, client_cert, network) = TLSAcceptor::new(c)?.accept(stream).await?;
+                Ok((network, tenant_id, client_cert))
             }
             None => Ok((Box::new(stream), None, None)),
         }
         #[cfg(not(any(feature = "use-rustls", feature = "use-native-tls")))]
-        Ok((Box::new(stream), None, None))
+        {
+            let _ = tls;
+            Ok((Box::new(stream), None, None))
+        }
     }
 
     pub async fn start(&mut self, link_type: LinkType) -> Result<(), Error> {
@@ -438,68 +441,85 @@ impl<P: Protocol + Clone + Send + 'static> Server<P> {
                 }
             };
 
-            let (network, tenant_id, cn) = match self.tls_accept(stream).await {
-                Ok(o) => o,
-                Err(e) => {
-                    error!(error=?e, "Tls accept error");
-                    continue;
-                }
-            };
-
-            info!(
-                name=?self.config.name, ?addr, count, tenant=?tenant_id, "accept"
-            );
-
             let config = config.clone();
             let router_tx = self.router_tx.clone();
+            let protocol = self.protocol.clone();
+            let will_handlers = self.awaiting_will_handler.clone();
+            let tls = self.config.tls.clone();
+            let name = self.config.name.clone();
+            let id = count;
             count += 1;
 
-            let protocol = self.protocol.clone();
-            match link_type {
+            let span = match link_type {
                 #[cfg(feature = "websocket")]
-                LinkType::Websocket => {
-                    let stream = match accept_hdr_async(network, WSCallback).await {
-                        Ok(s) => Box::new(WsStream::new(s)),
-                        Err(e) => {
-                            error!(error=?e, "Websocket failed handshake");
-                            continue;
+                LinkType::Websocket => tracing::info_span!(
+                    "websocket_link",
+                    client_id = field::Empty,
+                    connection_id = field::Empty
+                ),
+                LinkType::Remote => tracing::error_span!(
+                    "remote_link",
+                    tenant_id = field::Empty,
+                    client_id = field::Empty,
+                    connection_id = field::Empty,
+                ),
+            };
+
+            // The handshakes run on the connection's own task and within the
+            // connection timeout: a client that opens a socket and stays
+            // silent must not keep the listener from accepting others.
+            task::spawn(
+                async move {
+                    let timeout = Duration::from_millis(config.connection_timeout_ms.into());
+                    let accepted = time::timeout(timeout, async {
+                        let (network, tenant_id, client_cert) =
+                            match Self::tls_accept(tls.as_ref(), stream).await {
+                                Ok(o) => o,
+                                Err(e) => {
+                                    error!(error=?e, "Tls accept error");
+                                    return None;
+                                }
+                            };
+                        let network: Box<dyn N> = match link_type {
+                            #[cfg(feature = "websocket")]
+                            LinkType::Websocket => {
+                                match accept_hdr_async(network, WSCallback).await {
+                                    Ok(s) => Box::new(WsStream::new(s)),
+                                    Err(e) => {
+                                        error!(error=?e, "Websocket failed handshake");
+                                        return None;
+                                    }
+                                }
+                            }
+                            LinkType::Remote => network,
+                        };
+                        Some((network, tenant_id, client_cert))
+                    })
+                    .await;
+                    let (network, tenant_id, client_cert) = match accepted {
+                        Ok(Some(accepted)) => accepted,
+                        Ok(None) => return,
+                        Err(_) => {
+                            warn!(?addr, "Handshake timed out");
+                            return;
                         }
                     };
-                    task::spawn(
-                        remote(
-                            config,
-                            tenant_id.clone(),
-                            cn.clone(),
-                            router_tx,
-                            stream,
-                            protocol,
-                            self.awaiting_will_handler.clone(),
-                        )
-                        .instrument(tracing::info_span!(
-                            "websocket_link",
-                            client_id = field::Empty,
-                            connection_id = field::Empty
-                        )),
-                    )
-                }
-                LinkType::Remote => task::spawn(
+
+                    info!(?name, ?addr, count = id, tenant=?tenant_id, "accept");
+                    Span::current().record("tenant_id", field::debug(&tenant_id));
                     remote(
                         config,
-                        tenant_id.clone(),
-                        cn.clone(),
+                        tenant_id,
+                        client_cert,
                         router_tx,
                         network,
                         protocol,
-                        self.awaiting_will_handler.clone(),
+                        will_handlers,
                     )
-                    .instrument(tracing::error_span!(
-                        "remote_link",
-                        ?tenant_id,
-                        client_id = field::Empty,
-                        connection_id = field::Empty,
-                    )),
-                ),
-            };
+                    .await
+                }
+                .instrument(span),
+            );
 
             time::sleep(delay).await;
         }
@@ -575,7 +595,7 @@ impl Drop for DisconnectGuard {
 async fn remote<P: Protocol>(
     config: Arc<ConnectionSettings>,
     tenant_id: Option<String>,
-    cn: Option<String>,
+    client_cert: Option<ClientCert>,
     router_tx: Sender<(ConnectionId, Event)>,
     stream: Box<dyn N>,
     protocol: P,
@@ -624,7 +644,7 @@ async fn remote<P: Protocol>(
     let conn_token = NEXT_CONN_TOKEN.fetch_add(1, Ordering::Relaxed);
     let disconnect_handler = config.disconnect_handler.clone();
     let namespace =
-        match handle_auth_with_client_id(config, &connect_packet, &client_id, cn, conn_token).await
+        match handle_auth_with_client_id(config, &connect_packet, &client_id, client_cert, conn_token).await
         {
             Ok(namespace) => namespace,
             Err(e) => {
@@ -798,7 +818,7 @@ mod disconnect_hook_tests {
             disconnect_handler: None,
         };
         cfg.set_auth_handler(
-            move |_: String, _: String, _: String, _: Option<String>, tok: u64| {
+            move |_: String, _: String, _: String, _: Option<crate::ClientCert>, tok: u64| {
                 tok_tx.send(tok).unwrap();
                 let namespace = namespace.clone();
                 async move {
@@ -992,5 +1012,108 @@ mod disconnect_hook_tests {
 
         let panicking: crate::DisconnectHandler = Arc::new(|_, _| panic!("hook bug"));
         drop(DisconnectGuard::new(Some(panicking), "ns.x".to_owned(), 2));
+    }
+}
+
+#[cfg(all(test, feature = "use-rustls", not(feature = "verify-client-cert")))]
+mod tls_listener_tests {
+    use super::*;
+    use crate::{AuthOutcome, ClientCert};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+    /// Connect to `listen` over TLS, send a CONNECT without a login and wait
+    /// for the server to close the connection.
+    async fn connect(
+        listen: SocketAddr,
+        ca: &CertificateDer<'static>,
+        identity: Option<&rcgen::CertifiedKey>,
+    ) {
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.clone()).unwrap();
+        let builder = ClientConfig::builder().with_root_certificates(roots);
+        let config = match identity {
+            Some(id) => builder
+                .with_client_auth_cert(
+                    vec![id.cert.der().clone()],
+                    PrivatePkcs8KeyDer::from(id.key_pair.serialize_der()).into(),
+                )
+                .unwrap(),
+            None => builder.with_no_client_auth(),
+        };
+        let stream = TcpStream::connect(listen).await.unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from("localhost").unwrap(), stream)
+            .await
+            .unwrap();
+        // MQTT 3.1.1, clean session, keep alive 60, client id "dev".
+        tls.write_all(b"\x10\x0f\x00\x04MQTT\x04\x02\x00\x3c\x00\x03dev")
+            .await
+            .unwrap();
+        let _ = tls.read(&mut [0u8; 1]).await;
+    }
+
+    /// The auth handler gets the certificate of a client that has one, a
+    /// client without one is served too, and neither waits for a client that
+    /// opened a socket and stays silent.
+    #[tokio::test]
+    async fn client_certificates_are_optional_and_silent_clients_do_not_block() {
+        let server_id = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let device_id = rcgen::generate_simple_self_signed(vec!["device".into()]).unwrap();
+        let dir = std::env::temp_dir().join(format!("rumqttd-tls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        std::fs::write(&cert, server_id.cert.pem()).unwrap();
+        std::fs::write(&key, server_id.key_pair.serialize_pem()).unwrap();
+
+        let listen = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let (seen_tx, seen_rx) = flume::unbounded();
+        let mut config = ServerSettings {
+            name: "tls".to_owned(),
+            listen,
+            tls: Some(TlsConfig::Rustls {
+                capath: None,
+                certpath: cert.to_str().unwrap().to_owned(),
+                keypath: key.to_str().unwrap().to_owned(),
+                request_client_cert: true,
+            }),
+            next_connection_delay_ms: 1,
+            connections: ConnectionSettings {
+                connection_timeout_ms: 60_000,
+                max_payload_size: 1024,
+                max_inflight_count: 10,
+                auth: None,
+                external_auth: None,
+                dynamic_filters: false,
+                disconnect_handler: None,
+            },
+        };
+        config.set_auth_handler(
+            move |_: String, _: String, _: String, cert: Option<ClientCert>, _: u64| {
+                seen_tx.send(cert.map(|c| c.der)).unwrap();
+                async { AuthOutcome::Reject }
+            },
+        );
+        let (router_tx, _router_rx) = flume::bounded(1);
+        let mut server = Server::new(config, router_tx, V4);
+        tokio::spawn(async move { server.start(LinkType::Remote).await });
+        time::sleep(Duration::from_millis(100)).await;
+
+        let _silent = TcpStream::connect(listen).await.unwrap();
+        let ca = server_id.cert.der();
+        time::timeout(Duration::from_secs(10), async {
+            connect(listen, ca, Some(&device_id)).await;
+            connect(listen, ca, None).await;
+        })
+        .await
+        .expect("the silent client blocked the listener");
+
+        assert_eq!(seen_rx.try_recv(), Ok(Some(device_id.cert.der().to_vec())));
+        assert_eq!(seen_rx.try_recv(), Ok(None));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

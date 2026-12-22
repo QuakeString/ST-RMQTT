@@ -29,7 +29,7 @@ fn main() {
     server.set_auth_handler(auth);
 
     // or you can pass closure
-    // server.set_auth_handler(|_client_id, _username, _password, _cert_cn, _conn_token| async {
+    // server.set_auth_handler(|_client_id, _username, _password, _client_cert, _conn_token| async {
     //     // perform auth
     //     true
     // });
@@ -43,7 +43,7 @@ async fn auth(
     _client_id: String,
     _username: String,
     _password: String,
-    _cert_cn: Option<String>,
+    _client_cert: Option<rumqttd::ClientCert>,
     _conn_token: u64,
 ) -> bool {
     // users can fetch data from DB or tokens and use them!
