@@ -271,20 +271,17 @@ async fn handle_auth(
         return Ok(None);
     }
 
-    // if authentication is configured and connect packet doesn't have login details
-    // return an error
-    let Some(login) = login else {
-        return Err(Error::InvalidAuth);
-    };
-
-    let username = &login.username;
-    let password = &login.password;
-
     if let Some(auth) = &config.external_auth {
+        // A CONNECT without login details is the handler's to judge, as an
+        // empty username and password: a device may be known by its client id
+        // or its client certificate alone.
+        let (username, password) = login
+            .map(|login| (login.username.to_owned(), login.password.to_owned()))
+            .unwrap_or_default();
         let outcome = auth(
             client_id.to_owned(),
-            username.to_owned(),
-            password.to_owned(),
+            username,
+            password,
             cn.clone(),
             conn_token,
         )
@@ -304,9 +301,14 @@ async fn handle_auth(
         };
     }
 
+    // Static credentials always need login details.
+    let Some(login) = login else {
+        return Err(Error::InvalidAuth);
+    };
+
     if let Some(pairs) = &config.auth {
-        if let Some(stored_password) = pairs.get(username) {
-            if stored_password.as_bytes().ct_eq(password.as_bytes()).into() {
+        if let Some(stored_password) = pairs.get(&login.username) {
+            if stored_password.as_bytes().ct_eq(login.password.as_bytes()).into() {
                 return Ok(None);
             }
         }
@@ -370,6 +372,29 @@ mod tests {
 
         let r = handle_auth(Arc::new(cfg), Some(&login), "", None, 1).await;
         assert!(r.is_ok());
+    }
+
+    /// Without login details the external handler decides, seeing the client id
+    /// and an empty username and password.
+    #[tokio::test]
+    async fn no_login_is_judged_by_the_external_handler() {
+        let mut cfg = config();
+        cfg.set_auth_handler(
+            |client_id: String, user: String, pass: String, _: Option<String>, _: u64| async move {
+                client_id == "known" && user.is_empty() && pass.is_empty()
+            },
+        );
+        let cfg = Arc::new(cfg);
+
+        assert!(handle_auth(cfg.clone(), None, "known", None, 1).await.is_ok());
+        assert!(handle_auth(cfg, None, "unknown", None, 1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn no_login_fails_static_auth() {
+        let mut cfg = config();
+        cfg.auth = Some(HashMap::new());
+        assert!(handle_auth(Arc::new(cfg), None, "known", None, 1).await.is_err());
     }
 
     #[tokio::test]
