@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `request_client_cert` in the rustls TLS settings asks clients for a
   certificate without requiring one. The external auth handler gets it as a
-  `ClientCert`; no CA is checked.
+  `ClientCert`, with the other certificates the client sent; no CA is checked.
 ### Changed
 - The external auth handler's fourth argument is `Option<ClientCert>` (the
   certificate and its common name) instead of `Option<String>`.

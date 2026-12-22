@@ -141,10 +141,11 @@ impl TLSAcceptor {
                     .get_ref()
                     .1
                     .peer_certificates()
-                    .and_then(|chain| chain.first())
-                    .map(|cert| ClientCert {
+                    .and_then(|chain| chain.split_first())
+                    .map(|(cert, others)| ClientCert {
                         common_name: extract_cn(cert),
                         der: cert.to_vec(),
+                        intermediates: others.iter().map(|c| c.to_vec()).collect(),
                     });
 
                 #[cfg(feature = "verify-client-cert")]

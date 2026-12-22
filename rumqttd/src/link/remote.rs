@@ -567,6 +567,7 @@ mod tests {
             Some(crate::ClientCert {
                 der: vec![],
                 common_name: Some("cn".to_owned()),
+                intermediates: Vec::new(),
             }),
             7,
         )

@@ -108,6 +108,10 @@ pub struct ClientCert {
     pub der: Vec<u8>,
     /// The Common Name of its subject, if it has one.
     pub common_name: Option<String>,
+    /// The other certificates the client sent, DER encoded, in its order. They
+    /// are usually the CAs that issued the certificate, but nothing has checked
+    /// that.
+    pub intermediates: Vec<Vec<u8>>,
 }
 
 pub type AuthHandler = Arc<

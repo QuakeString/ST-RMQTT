@@ -1036,7 +1036,7 @@ mod tls_listener_tests {
         let config = match identity {
             Some(id) => builder
                 .with_client_auth_cert(
-                    vec![id.cert.der().clone()],
+                    vec![id.cert.der().clone(), ca.clone()],
                     PrivatePkcs8KeyDer::from(id.key_pair.serialize_der()).into(),
                 )
                 .unwrap(),
@@ -1094,7 +1094,7 @@ mod tls_listener_tests {
         };
         config.set_auth_handler(
             move |_: String, _: String, _: String, cert: Option<ClientCert>, _: u64| {
-                seen_tx.send(cert.map(|c| c.der)).unwrap();
+                seen_tx.send(cert.map(|c| (c.der, c.intermediates))).unwrap();
                 async { AuthOutcome::Reject }
             },
         );
@@ -1112,7 +1112,8 @@ mod tls_listener_tests {
         .await
         .expect("the silent client blocked the listener");
 
-        assert_eq!(seen_rx.try_recv(), Ok(Some(device_id.cert.der().to_vec())));
+        let sent = (device_id.cert.der().to_vec(), vec![ca.to_vec()]);
+        assert_eq!(seen_rx.try_recv(), Ok(Some(sent)));
         assert_eq!(seen_rx.try_recv(), Ok(None));
         let _ = std::fs::remove_dir_all(dir);
     }
