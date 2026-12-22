@@ -53,3 +53,4 @@ allow-duplicate-clientid = []
 pretty_env_logger = "0.5.0"
 config = "0.14"
 pretty_assertions = "1.4.0"
+rcgen = "0.13"

@@ -100,12 +100,22 @@ pub fn is_valid_namespace(namespace: &str) -> bool {
     !namespace.is_empty() && !namespace.chars().any(|c| "+$#/.".contains(c))
 }
 
+/// The certificate a TLS client presented. The handshake has proven that the
+/// client holds its private key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientCert {
+    /// The certificate itself, DER encoded.
+    pub der: Vec<u8>,
+    /// The Common Name of its subject, if it has one.
+    pub common_name: Option<String>,
+}
+
 pub type AuthHandler = Arc<
     dyn Fn(
             ClientId,
             AuthUser,
             AuthPass,
-            Option<String>,
+            Option<ClientCert>,
             ConnToken,
         ) -> Pin<Box<dyn std::future::Future<Output = AuthOutcome> + Send>>
         + Send
@@ -157,6 +167,12 @@ pub enum TlsConfig {
         capath: Option<String>,
         certpath: String,
         keypath: String,
+        /// Ask clients for a certificate without requiring one, and hand it to
+        /// the external auth handler as a [`ClientCert`]. The handshake proves
+        /// the client holds its private key; no CA is checked, so whether the
+        /// certificate is known is the handler's to decide.
+        #[serde(default)]
+        request_client_cert: bool,
     },
     NativeTls {
         pkcs12path: String,
@@ -173,6 +189,7 @@ impl TlsConfig {
                 capath,
                 certpath,
                 keypath,
+                ..
             } => {
                 let ca = capath.is_none() || capath.as_ref().is_some_and(|v| Path::new(v).exists());
 
@@ -195,7 +212,7 @@ pub struct ServerSettings {
 impl ServerSettings {
     pub fn set_auth_handler<F, O>(&mut self, auth_fn: F)
     where
-        F: Fn(ClientId, AuthUser, AuthPass, Option<String>, ConnToken) -> O
+        F: Fn(ClientId, AuthUser, AuthPass, Option<ClientCert>, ConnToken) -> O
             + Send
             + Sync
             + 'static,
@@ -248,12 +265,12 @@ impl ConnectionSettings {
     /// Install the external auth handler.
     ///
     /// It receives the finalized client id, the username, the password, the
-    /// client certificate CN (TLS only) and the connection's [`ConnToken`],
+    /// client's certificate (TLS only, when one was presented) and the connection's [`ConnToken`],
     /// and returns anything convertible into an [`AuthOutcome`] — a `bool`
     /// for plain accept/reject, or an `AuthOutcome` to scope the connection.
     pub fn set_auth_handler<F, O>(&mut self, auth_fn: F)
     where
-        F: Fn(ClientId, AuthUser, AuthPass, Option<String>, ConnToken) -> O
+        F: Fn(ClientId, AuthUser, AuthPass, Option<ClientCert>, ConnToken) -> O
             + Send
             + Sync
             + 'static,
@@ -262,8 +279,8 @@ impl ConnectionSettings {
         O::IntoFuture: Send,
     {
         self.external_auth = Some(Arc::new(
-            move |client_id, username, password, cert_cn, conn_token| {
-                let auth = auth_fn(client_id, username, password, cert_cn, conn_token).into_future();
+            move |client_id, username, password, client_cert, conn_token| {
+                let auth = auth_fn(client_id, username, password, client_cert, conn_token).into_future();
                 Box::pin(async move { auth.await.into() })
             },
         ));

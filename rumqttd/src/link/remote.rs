@@ -4,7 +4,7 @@ use crate::link::network::Network;
 use crate::local::LinkBuilder;
 use crate::protocol::{ConnAck, Connect, ConnectReturnCode, Login, Packet, Protocol};
 use crate::router::{Event, Notification};
-use crate::{AuthOutcome, ConnToken, ConnectionId, ConnectionSettings};
+use crate::{AuthOutcome, ClientCert, ConnToken, ConnectionId, ConnectionSettings};
 
 use flume::{RecvError, SendError, Sender, TrySendError};
 use std::cmp::min;
@@ -243,7 +243,7 @@ pub async fn handle_auth_with_client_id(
     config: Arc<ConnectionSettings>,
     connect_packet: &Packet,
     final_client_id: &str,
-    cn: Option<String>,
+    client_cert: Option<ClientCert>,
     conn_token: ConnToken,
 ) -> Result<Option<String>, Error> {
     // The router refuses these ids when the connection registers, but that is
@@ -257,14 +257,14 @@ pub async fn handle_auth_with_client_id(
         Packet::Connect(_, _, _, _, ref login) => login.as_ref(),
         _ => return Ok(None),
     };
-    handle_auth(config, login, final_client_id, cn, conn_token).await
+    handle_auth(config, login, final_client_id, client_cert, conn_token).await
 }
 
 async fn handle_auth(
     config: Arc<ConnectionSettings>,
     login: Option<&Login>,
     client_id: &str,
-    cn: Option<String>,
+    client_cert: Option<ClientCert>,
     conn_token: ConnToken,
 ) -> Result<Option<String>, Error> {
     if config.auth.is_none() && config.external_auth.is_none() {
@@ -282,7 +282,7 @@ async fn handle_auth(
             client_id.to_owned(),
             username,
             password,
-            cn.clone(),
+            client_cert.clone(),
             conn_token,
         )
         .await;
@@ -327,7 +327,7 @@ async fn handle_auth(
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
-    use crate::{protocol::Login, ConnectionSettings};
+    use crate::{protocol::Login, ClientCert, ConnectionSettings};
 
     use super::handle_auth;
 
@@ -384,7 +384,7 @@ mod tests {
     async fn no_login_is_judged_by_the_external_handler() {
         let mut cfg = config();
         cfg.set_auth_handler(
-            |client_id: String, user: String, pass: String, _: Option<String>, _: u64| async move {
+            |client_id: String, user: String, pass: String, _: Option<ClientCert>, _: u64| async move {
                 client_id == "known" && user.is_empty() && pass.is_empty()
             },
         );
@@ -425,7 +425,8 @@ mod tests {
         let mut map = HashMap::<String, String>::new();
         map.insert("wrong".to_owned(), "wrong".to_owned());
 
-        let dynamic = |_: String, _: String, _: String, _: Option<String>, _: u64| async { true };
+        let dynamic =
+            |_: String, _: String, _: String, _: Option<ClientCert>, _: u64| async { true };
 
         let mut cfg = config();
         cfg.auth = Some(map);
@@ -442,7 +443,8 @@ mod tests {
         let mut map = HashMap::<String, String>::new();
         map.insert("wrong".to_owned(), "wrong".to_owned());
 
-        let dynamic = |_: String, _: String, _: String, _: Option<String>, _: u64| async { false };
+        let dynamic =
+            |_: String, _: String, _: String, _: Option<ClientCert>, _: u64| async { false };
 
         let mut cfg = config();
         cfg.auth = Some(map);
@@ -470,7 +472,7 @@ mod tests {
     async fn forbidden_client_id_is_refused_before_auth_handler() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static CALLS: AtomicUsize = AtomicUsize::new(0);
-        let counting = |_: String, _: String, _: String, _: Option<String>, _: u64| async {
+        let counting = |_: String, _: String, _: String, _: Option<ClientCert>, _: u64| async {
             CALLS.fetch_add(1, Ordering::SeqCst);
             true
         };
@@ -509,15 +511,16 @@ mod tests {
 
     #[tokio::test]
     async fn external_auth_clousre_or_fnptr_type_check_or_fail_compile() {
-        let closure = |_: String, _: String, _: String, _: Option<String>, _: u64| async { false };
-        async fn fnptr(_: String, _: String, _: String, _: Option<String>, _: u64) -> bool {
+        let closure =
+            |_: String, _: String, _: String, _: Option<ClientCert>, _: u64| async { false };
+        async fn fnptr(_: String, _: String, _: String, _: Option<ClientCert>, _: u64) -> bool {
             true
         }
         async fn scoped(
             _: String,
             _: String,
             _: String,
-            _: Option<String>,
+            _: Option<crate::ClientCert>,
             _: u64,
         ) -> crate::AuthOutcome {
             crate::AuthOutcome::Accept { namespace: None }
@@ -534,7 +537,7 @@ mod tests {
         let login = login();
         let mut cfg = config();
         cfg.set_auth_handler(
-            |cid: String, _: String, _: String, _: Option<String>, tok: u64| async move {
+            |cid: String, _: String, _: String, _: Option<crate::ClientCert>, tok: u64| async move {
                 crate::AuthOutcome::Accept {
                     namespace: Some(format!("ns{tok}-{}", cid.len())),
                 }
@@ -550,7 +553,7 @@ mod tests {
         static SEEN: Mutex<Option<(String, u64)>> = Mutex::new(None);
         let mut cfg = config();
         cfg.set_auth_handler(
-            |cid: String, _: String, _: String, _: Option<String>, tok: u64| async move {
+            |cid: String, _: String, _: String, _: Option<crate::ClientCert>, tok: u64| async move {
                 *SEEN.lock().unwrap() = Some((cid, tok));
                 crate::AuthOutcome::Accept {
                     namespace: Some("dev".to_owned()),
@@ -561,7 +564,10 @@ mod tests {
             Arc::new(cfg),
             &connect_packet("O.Acme.esp"),
             "O.Acme.esp",
-            Some("cn".to_owned()),
+            Some(crate::ClientCert {
+                der: vec![],
+                common_name: Some("cn".to_owned()),
+            }),
             7,
         )
         .await;
@@ -577,7 +583,7 @@ mod tests {
         let login = login();
         let mut cfg = config();
         cfg.set_auth_handler(
-            |_: String, _: String, _: String, _: Option<String>, _: u64| async { true },
+            |_: String, _: String, _: String, _: Option<ClientCert>, _: u64| async { true },
         );
         let r = handle_auth(Arc::new(cfg), Some(&login), "abc", None, 1).await;
         assert_eq!(r.unwrap(), None);
@@ -588,7 +594,7 @@ mod tests {
         let login = login();
         let mut cfg = config();
         cfg.set_auth_handler(
-            |_: String, _: String, _: String, _: Option<String>, _: u64| async {
+            |_: String, _: String, _: String, _: Option<ClientCert>, _: u64| async {
                 crate::AuthOutcome::Reject
             },
         );
@@ -603,7 +609,7 @@ mod tests {
             let mut cfg = config();
             let ns = bad.to_owned();
             cfg.set_auth_handler(
-                move |_: String, _: String, _: String, _: Option<String>, _: u64| {
+                move |_: String, _: String, _: String, _: Option<ClientCert>, _: u64| {
                     let ns = ns.clone();
                     async move {
                         crate::AuthOutcome::Accept {

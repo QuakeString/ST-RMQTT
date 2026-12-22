@@ -8,7 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `request_client_cert` in the rustls TLS settings asks clients for a
+  certificate without requiring one. The external auth handler gets it as a
+  `ClientCert`; no CA is checked.
 ### Changed
+- The external auth handler's fourth argument is `Option<ClientCert>` (the
+  certificate and its common name) instead of `Option<String>`.
 ### Deprecated
 ### Removed
 ### Fixed 
@@ -18,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A CONNECT without a username and password reaches the external auth handler,
   as an empty username and password. It was refused before the handler could
   recognise a device known by its client id or client certificate alone.
+- TLS and websocket handshakes run on the connection's own task, within
+  `connection_timeout_ms`. One client that connected and stayed silent kept the
+  listener from accepting anyone else.
 ### Security
 
 
