@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Devices can subscribe to the OTA download topics (`v2/fw/response/+/chunk/+`,
   `v2/fw/error`, and `sw` for software). The subscription was refused and the
   device disconnected, so firmware could not be fetched over MQTT.
+- A CONNECT without a username and password reaches the external auth handler,
+  as an empty username and password. It was refused before the handler could
+  recognise a device known by its client id or client certificate alone.
 ### Security
 
 
