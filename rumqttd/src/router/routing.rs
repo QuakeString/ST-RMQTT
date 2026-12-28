@@ -1978,7 +1978,8 @@ fn validate_subscription(
 ///
 /// Every server->device downlink in SENTIENT is under `v1/devices/me/...`
 /// (attributes, attribute responses, RPC requests) or `v1/gateway/...` for a
-/// gateway's sub-devices, plus the provisioning response. `me` is resolved
+/// gateway's sub-devices, plus the provisioning response, OTA chunks and the
+/// commands of a Sparkplug B edge node. `me` is resolved
 /// per-connection from the authenticated session and downlink is addressed to
 /// the specific connection, so a device only ever receives its own data.
 /// Everything else -- `#`, bare wildcards, and explicit `v1/devices/<uuid>/...`
@@ -1997,6 +1998,25 @@ fn sentient_remote_subscription_allowed(path: &str) -> bool {
         || p == "/provision/response"
         || p == "provision/response"
         || sentient_ota_downlink(p)
+        || sparkplug_downlink(p)
+}
+
+/// What a Sparkplug B edge node subscribes to: the commands for itself and its
+/// devices (`spBv1.0/<group>/NCMD/<node>`, `spBv1.0/<group>/DCMD/<node>/...`)
+/// and the state of a primary host. Commands are written to the addressed
+/// connection, so the subscription only ever receives that node's own. The
+/// group and the node must be named: no wildcard over other nodes.
+fn sparkplug_downlink(p: &str) -> bool {
+    let named = |part: &str| !part.is_empty() && !part.contains(['+', '#']);
+    let mut parts = p.splitn(4, '/');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("STATE"), Some(host), None, None) => named(host),
+        (Some("spBv1.0"), Some("STATE"), Some(host), None) => named(host),
+        (Some("spBv1.0"), Some(group), Some("NCMD" | "DCMD"), Some(rest)) => {
+            named(group) && named(rest.split('/').next().unwrap_or_default())
+        }
+        _ => false,
+    }
 }
 
 /// The OTA package download downlink a device subscribes to
@@ -2720,6 +2740,25 @@ mod sentient_sub_acl_tests {
         // `me`-prefixed but not the `me` device: must not be treated as own.
         assert!(!allowed("v1/devices/meta/telemetry"));
         assert!(!allowed("v1/devices/measure"));
+    }
+
+    #[test]
+    fn sparkplug_node_may_hear_its_own_commands_only() {
+        assert!(allowed("spBv1.0/Plant/NCMD/Node 1"));
+        assert!(allowed("spBv1.0/Plant/NCMD/Node 1/#"));
+        assert!(allowed("spBv1.0/Plant/DCMD/Node 1/+"));
+        assert!(allowed("spBv1.0/Plant/DCMD/Node 1/Pump"));
+        assert!(allowed("spBv1.0/STATE/scada"));
+        assert!(allowed("STATE/scada"));
+        assert!(!allowed("spBv1.0/#"));
+        assert!(!allowed("spBv1.0/+/NCMD/Node 1"));
+        assert!(!allowed("spBv1.0/Plant/NCMD/+"));
+        assert!(!allowed("spBv1.0/Plant/NCMD/#"));
+        assert!(!allowed("spBv1.0/Plant/NCMD"));
+        assert!(!allowed("spBv1.0/Plant/NDATA/Node 1"));
+        assert!(!allowed("spBv1.0/Plant/DDATA/Node 1/Pump"));
+        assert!(!allowed("spBv1.0/STATE/+"));
+        assert!(!allowed("STATE/#"));
     }
 
     #[test]
